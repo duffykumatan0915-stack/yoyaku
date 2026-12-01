@@ -15,6 +15,7 @@ LATEST = (19, 45)          # この時刻までに始まる枠
 WEEKDAYS_ONLY = True       # 平日(月〜金)だけ
 DAYS_AHEAD = 14            # 何日先まで見るか(お店の受付は2週間先まで)
 AUTO_BOOK = True           # False にすると通知だけ
+ONLY_1945_MONTHS = {12}    # この月は 19:45 の枠だけ狙う(例: {12} は12月だけ)
 # =================================================
 
 BOOK_URL = "https://book.squareup.com/appointments/jjrlxic0iqozmk/location/LZ3BS3Y7KEAKD/services/3CIYMNCBEMMPYIQDLU267PIZ"
@@ -62,6 +63,8 @@ def fetch_slots(now):
 
 def wanted(t):
     if WEEKDAYS_ONLY and t.weekday() >= 5:
+        return False
+    if t.month in ONLY_1945_MONTHS and (t.hour, t.minute) != (19, 45):
         return False
     return EARLIEST <= (t.hour, t.minute) <= LATEST
 
