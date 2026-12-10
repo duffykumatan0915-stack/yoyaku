@@ -149,10 +149,27 @@ def snipe(now, booked, log, submit=True, day=None, targets=None, open_shift=None
     first_open = min(t - shift for t in targets)
     last_give_up = max(t - shift for t in targets) + dt.timedelta(minutes=20)
 
-    # 最初の枠が開く1分前まで待つ
-    wait = (first_open - dt.timedelta(seconds=60) - dt.datetime.now(JST)).total_seconds()
-    if wait > 0:
-        time.sleep(wait)
+    # 最初の枠が開く1分前まで待つ。待ってる間も1分ごとにキャンセル待ちを見て、空いたら取る
+    while True:
+        wait = (first_open - dt.timedelta(seconds=60) - dt.datetime.now(JST)).total_seconds()
+        if wait <= 0:
+            break
+        try:
+            for t in fetch_slots(dt.datetime.now(JST)):
+                d = t.date().isoformat()
+                if not wanted(t) or t.date() == day or d in booked:
+                    continue
+                refresh_booked(booked)
+                if d in booked:
+                    continue
+                result, msg = book(t)
+                log.append(f"(待機中のキャンセル待ち) {label(t)} の予約: {msg}")
+                if result == "ok":
+                    booked[d] = label(t)
+                    send_line(f"🎉 予約取れたで！\nALiS永楽 ヘアセット(洋装) りりさん\n📅 {label(t)}\n\n行かれへん時は早めにキャンセルしてな。")
+        except Exception:
+            pass
+        time.sleep(max(1, min(60, (first_open - dt.timedelta(seconds=60) - dt.datetime.now(JST)).total_seconds())))
     refresh_booked(booked)
     if day.isoformat() in booked:
         log.append(f"張り付きモード:{booked[day.isoformat()]} がもう予約済みやから中止")
@@ -297,8 +314,8 @@ def main():
         log.append(f"予約テスト {label(t)}: {msg}")
         send_line(f"🧪 予約テスト({label(t)}):{msg}")
 
-    # 張り付きモード:17:40〜20:45 の間に動いた時だけ
-    if AUTO_BOOK and (dt.time(17, 40) <= now.time() <= dt.time(LATEST[0] + 1, LATEST[1] % 60)):
+    # 張り付きモード:15:40〜20:45 の間に動いた時だけ(GitHubが遅れても間に合うよう、早めから待つ)
+    if AUTO_BOOK and (dt.time(15, 40) <= now.time() <= dt.time(LATEST[0] + 1, LATEST[1] % 60)):
         snipe(now, booked, log)
         now = dt.datetime.now(JST)
         slots = fetch_slots(now)
@@ -336,12 +353,4 @@ def main():
     if notable or os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
         lf = pathlib.Path("log.md")
         old_lines = lf.read_text(encoding="utf-8").splitlines() if lf.exists() else []
-        lf.write_text("\n".join((old_lines + [""] + log)[-400:]) + "\n", encoding="utf-8")
-    print(text)
-    if os.getenv("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-            f.write(text + "\n")
-
-
-if __name__ == "__main__":
-    main()
+        lf.write_text("\n".join((old_lines + [""] + log)[-400:]) + "\n", encoding="utf-8
