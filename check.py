@@ -1,262 +1,17 @@
-"""ALiS永楽 自動予約チェッカー
-ヘアセット 洋装 / りりさん / 平日 19:30〜19:45 スタートの枠が空いたら自動で予約し、LINE で知らせる。
-1日1枠まで(お店のルールで同じ日に2枠は不可)。別の日は何件でも取る。
+"""ALiS永楽 自動予約チェッカー(これを動かす)
+ヘアセット 洋装 / りりさん / 平日 19:30〜19:45 スタートの枠が空いたら自動で予約する。
+設定は core.py の上の方。1日1枠まで(お店のルールで同じ日に2枠は不可)。
 """
 import datetime as dt
 import json
 import os
 import pathlib
-import urllib.request
-from zoneinfo import ZoneInfo
+import sys
 
-# ===== 設定(ここを変えれば条件を変えられる) =====
-EARLIEST = (19, 30)        # この時刻以降に始まる枠
-LATEST = (19, 45)          # この時刻までに始まる枠
-WEEKDAYS_ONLY = True       # 平日(月〜金)だけ
-DAYS_AHEAD = 14            # 何日先まで見るか(お店の受付は2週間先まで)
-AUTO_BOOK = True           # False にすると通知だけ
-ONLY_1945_MONTHS = {12}    # この月は 19:45 の枠だけ狙う(例: {12} は12月だけ)
-# =================================================
-
-BOOK_URL = "https://book.squareup.com/appointments/jjrlxic0iqozmk/location/LZ3BS3Y7KEAKD/services/3CIYMNCBEMMPYIQDLU267PIZ"
-API = "https://app.squareup.com/appointments/api/buyer/availability"
-LOCATION_ID = "LZ3BS3Y7KEAKD"
-SERVICE_ID = "OVJQUJSMSBROOCAAM44OAIOE"   # ヘアセット > 洋装
-STAFF_TOKEN = "TMlZNABHoCnIPfIk"          # りり
-STAFF_ID = "qnrg2pynk9mmo2"
-
-JST = ZoneInfo("Asia/Tokyo")
-STATE = pathlib.Path("state.json")
-YOUBI = "月火水木金土日"
-
-
-# ---------- 空き枠を調べる ----------
-def fetch_slots(now):
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = (start + dt.timedelta(days=DAYS_AHEAD + 1)) - dt.timedelta(milliseconds=1)
-    body = {"search_availability_request": {"query": {"filter": {
-        "start_at_range": {
-            "start_at": start.isoformat(timespec="milliseconds"),
-            "end_at": end.isoformat(timespec="milliseconds"),
-        },
-        "location_id": LOCATION_ID,
-        "segment_filters": [{
-            "service_variation_id": SERVICE_ID,
-            "team_member_id_filter": {"any": [STAFF_TOKEN]},
-        }],
-    }}}}
-    req = urllib.request.Request(API, data=json.dumps(body).encode(), headers={
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Origin": "https://book.squareup.com",
-        "Referer": "https://book.squareup.com/",
-        "User-Agent": "Mozilla/5.0",
-    })
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.load(r)
-    slots = set()
-    for a in data.get("availability", []):
-        if a.get("available") and a.get("staff_id") == STAFF_ID:
-            slots.add(dt.datetime.fromtimestamp(a["start"], JST))
-    return sorted(t for t in slots if t > now)
-
-
-def wanted(t):
-    if WEEKDAYS_ONLY and t.weekday() >= 5:
-        return False
-    if t.month in ONLY_1945_MONTHS and (t.hour, t.minute) != (19, 45):
-        return False
-    return EARLIEST <= (t.hour, t.minute) <= LATEST
-
-
-def label(t):
-    return f"{t.month}/{t.day}({YOUBI[t.weekday()]}) {t:%H:%M}"
-
-
-# ---------- 最新の予約記録を取り直す ----------
-def refresh_booked(booked):
-    """GitHub 上の最新の state.json を読み直して、ほかの実行が取った予約を booked に足す。
-    (古い記録のまま動き出した実行が、同じ日にもう1枠取ってしまうのを防ぐ)"""
-    import subprocess
-    try:
-        subprocess.run(["git", "fetch", "-q", "origin", "main"], timeout=20, check=True)
-        out = subprocess.run(["git", "show", "origin/main:state.json"], timeout=10,
-                             check=True, capture_output=True, text=True).stdout
-        latest = json.loads(out).get("booked_days", {})
-        added = {k: v for k, v in latest.items() if k not in booked}
-        booked.update(latest)
-        return added
-    except Exception:
-        return {}
-
-
-# ---------- 予約する(画面操作の部品は book_parts.py) ----------
-import sys  # noqa: E402
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from core import *  # noqa: E402,F401,F403
 from book_parts import *  # noqa: E402,F401,F403
-
-
-def book(t, submit=True):
-    """普段用:見つけた空き枠を予約する。結果を ("ok"|"held"|"fail", 説明) で返す。"""
-    from playwright.sync_api import sync_playwright
-    info = booking_info()
-    if not info:
-        return "fail", "予約用の Secrets(BOOK_LAST / BOOK_FIRST / BOOK_PHONE / BOOK_EMAIL)が足りへん"
-    with sync_playwright() as p:
-        browser, pg = new_page(p)
-        step = "ページを開く"
-        try:
-            prepare(pg)
-            step = "カレンダー表示"
-            if not go_calendar(pg, t.date()):
-                return "fail", "カレンダーで日付を選べへんかった"
-            step = "時間を押して入力・送信"
-            return checkout(pg, t, info, submit)
-        except Exception as e:
-            detail = str(e).splitlines()[0][:200] if isinstance(e, RuntimeError) else type(e).__name__
-            return "fail", f"「{step}」でエラー {detail}"
-        finally:
-            browser.close()
-
-
-def snipe(now, booked, log, submit=True, day=None, targets=None, open_shift=None):
-    """張り付きモード:2週間後の同じ日の19:30/19:45 は、今日の19:30/19:45 ぴったりに開く。
-    19:30 と 19:45 を同時に見張って、開いた瞬間に予約しにいく。
-    1回失敗したら、画面を全部閉じて新しく開き直してから、もう一回いく。"""
-    import time
-    from playwright.sync_api import sync_playwright
-
-    shift = open_shift if open_shift is not None else dt.timedelta(days=DAYS_AHEAD)
-    if day is None:
-        day = now.date() + dt.timedelta(days=DAYS_AHEAD)
-    if targets is None:
-        targets = []
-        h, m = EARLIEST
-        while (h, m) <= LATEST:
-            t = dt.datetime(day.year, day.month, day.day, h, m, tzinfo=JST)
-            if wanted(t) and t - shift + dt.timedelta(minutes=20) > now:
-                targets.append(t)
-            m += 15
-            h, m = h + m // 60, m % 60
-    if not targets or day.isoformat() in booked:
-        return
-    info = booking_info()
-    if not info:
-        log.append("張り付きモード:予約用の Secrets が足りへんから中止")
-        return
-
-    log.append("張り付きモード:" + "、".join(label(t) for t in targets) + " を狙う")
-    first_open = min(t - shift for t in targets)
-    last_give_up = max(t - shift for t in targets) + dt.timedelta(minutes=20)
-
-    # 最初の枠が開く1分前まで待つ。待ってる間も1分ごとにキャンセル待ちを見て、空いたら取る
-    while True:
-        wait = (first_open - dt.timedelta(seconds=60) - dt.datetime.now(JST)).total_seconds()
-        if wait <= 0:
-            break
-        try:
-            for t in fetch_slots(dt.datetime.now(JST)):
-                d = t.date().isoformat()
-                if not wanted(t) or t.date() == day or d in booked:
-                    continue
-                refresh_booked(booked)
-                if d in booked:
-                    continue
-                result, msg = book(t)
-                log.append(f"(待機中のキャンセル待ち) {label(t)} の予約: {msg}")
-                if result == "ok":
-                    booked[d] = label(t)
-                    send_line(f"🎉 予約取れたで！\nALiS永楽 ヘアセット(洋装) りりさん\n📅 {label(t)}\n\n行かれへん時は早めにキャンセルしてな。")
-        except Exception:
-            pass
-        time.sleep(max(1, min(60, (first_open - dt.timedelta(seconds=60) - dt.datetime.now(JST)).total_seconds())))
-    refresh_booked(booked)
-    if day.isoformat() in booked:
-        log.append(f"張り付きモード:{booked[day.isoformat()]} がもう予約済みやから中止")
-        return
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome")
-
-        def fresh():
-            """まっさらな画面を開いて、メニューとりりさんを選んだ状態で待機させる。"""
-            ctx = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo",
-                                      viewport={"width": 390, "height": 844})
-            pg = ctx.new_page()
-            pg.set_default_timeout(15000)
-            try:
-                prepare(pg)
-            except Exception:
-                pass
-            return ctx, pg
-
-        ctx, pg = fresh()
-        tries = {}
-        try:
-            while dt.datetime.now(JST) < last_give_up:
-                n = dt.datetime.now(JST)
-                try:
-                    open_now = set(fetch_slots(n))
-                except Exception:
-                    time.sleep(1)
-                    continue
-                pending = [t for t in targets
-                           if t - shift <= n < t - shift + dt.timedelta(minutes=20) and t in open_now]
-                if not pending:
-                    if n.second % 30 == 0:
-                        refresh_booked(booked)
-                        if day.isoformat() in booked:
-                            log.append(f"張り付きモード:{booked[day.isoformat()]} がもう予約済みやから中止")
-                            return
-                    time.sleep(1)
-                    continue
-                t = min(pending, key=lambda x: tries.get(x, 0))
-                tries[t] = tries.get(t, 0) + 1
-                stamp = n.strftime("%H:%M:%S")
-                step = "カレンダー表示"
-                try:
-                    if not pg.url.endswith("/services/3CIYMNCBEMMPYIQDLU267PIZ"):
-                        prepare(pg)
-                    if not go_calendar(pg, day):
-                        raise RuntimeError("カレンダーで日付を選べへんかった")
-                    step = "時間を押して入力・送信"
-                    result, msg = checkout(pg, t, info, submit)
-                except Exception as e:
-                    detail = str(e).splitlines()[0][:200] if isinstance(e, RuntimeError) else type(e).__name__
-                    result, msg = "fail", f"「{step}」でエラー {detail}"
-                log.append(f"張り付きモード {stamp} {label(t)}: {msg}")
-                if result in ("ok", "held"):
-                    if result == "ok":
-                        booked[day.isoformat()] = label(t)
-                        send_line(f"🎉 予約取れたで！\nALiS永楽 ヘアセット(洋装) りりさん\n📅 {label(t)}\n\n行かれへん時は早めにキャンセルしてな。")
-                    return
-                # 失敗したら画面を閉じて、まっさらな状態から開き直す
-                ctx.close()
-                ctx, pg = fresh()
-            log.append("張り付きモード:時間切れで取れへんかった")
-        except Exception as e:
-            log.append(f"張り付きモード:エラー {type(e).__name__}")
-        finally:
-            try:
-                ctx.close()
-            except Exception:
-                pass
-            browser.close()
-
-
-# ---------- LINE ----------
-def send_line(text):
-    token, uid = os.getenv("LINE_TOKEN"), os.getenv("LINE_USER_ID")
-    if not token or not uid:
-        print("LINE の設定(LINE_TOKEN / LINE_USER_ID)がまだやから通知は送らへん")
-        return
-    req = urllib.request.Request(
-        "https://api.line.me/v2/bot/message/push",
-        data=json.dumps({"to": uid, "messages": [{"type": "text", "text": text[:4900]}]}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-    )
-    urllib.request.urlopen(req, timeout=20)
-    print("LINE 送信OK")
+from snipe_parts import *  # noqa: E402,F401,F403
 
 
 # ---------- メイン ----------
@@ -353,4 +108,12 @@ def main():
     if notable or os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
         lf = pathlib.Path("log.md")
         old_lines = lf.read_text(encoding="utf-8").splitlines() if lf.exists() else []
-        lf.write_text("\n".join((old_lines + [""] + log)[-400:]) + "\n", encoding="utf-8
+        lf.write_text("\n".join((old_lines + [""] + log)[-400:]) + "\n", encoding="utf-8")
+    print(text)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+
+if __name__ == "__main__":
+    main()
