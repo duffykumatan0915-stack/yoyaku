@@ -10,12 +10,18 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 # ===== 設定(ここを変えれば条件を変えられる) =====
-EARLIEST = (19, 30)        # この時刻以降に始まる枠
-LATEST = (19, 45)          # この時刻までに始まる枠
+# 狙う開始時刻。月ごとに変えられる。書いてへん月は DEFAULT_TIMES を使う
+DEFAULT_TIMES = [(19, 30), (19, 45)]
+MONTH_TIMES = {
+    12: [(19, 45)],        # 12月は 19:45 だけ
+    1: [(20, 0)],          # 1月は 20:00 だけ
+}
 WEEKDAYS_ONLY = True       # 平日(月〜金)だけ
 DAYS_AHEAD = 14            # 何日先まで見るか(お店の受付は2週間先まで)
 AUTO_BOOK = True           # False にすると通知だけ
-ONLY_1945_MONTHS = {12}    # この月は 19:45 の枠だけ狙う(例: {12} は12月だけ)
+# 張り付きモードが見張る時間の幅(上の時刻が全部この中に入るようにしとく)
+EARLIEST = (19, 30)
+LATEST = (20, 0)
 # =================================================
 
 BOOK_URL = "https://book.squareup.com/appointments/jjrlxic0iqozmk/location/LZ3BS3Y7KEAKD/services/3CIYMNCBEMMPYIQDLU267PIZ"
@@ -64,9 +70,7 @@ def fetch_slots(now):
 def wanted(t):
     if WEEKDAYS_ONLY and t.weekday() >= 5:
         return False
-    if t.month in ONLY_1945_MONTHS and (t.hour, t.minute) != (19, 45):
-        return False
-    return EARLIEST <= (t.hour, t.minute) <= LATEST
+    return (t.hour, t.minute) in MONTH_TIMES.get(t.month, DEFAULT_TIMES)
 
 
 def label(t):
@@ -82,7 +86,8 @@ def refresh_booked(booked):
         subprocess.run(["git", "fetch", "-q", "origin", "main"], timeout=20, check=True)
         out = subprocess.run(["git", "show", "origin/main:state.json"], timeout=10,
                              check=True, capture_output=True, text=True).stdout
-        latest = json.loads(out).get("booked_days", {})
+        today = dt.datetime.now(JST).date().isoformat()
+        latest = {k: v for k, v in json.loads(out).get("booked_days", {}).items() if k >= today}
         added = {k: v for k, v in latest.items() if k not in booked}
         booked.update(latest)
         return added
